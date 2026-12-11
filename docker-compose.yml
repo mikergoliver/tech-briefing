@@ -1,0 +1,25 @@
+services:
+  tech-briefing:
+    build: .
+    image: tech-briefing:local
+    container_name: tech-briefing
+    restart: unless-stopped
+    labels:
+      - "wud.watch=false"
+    environment:
+      - TZ=${TZ:-Europe/London}
+      - SCHEDULE_TIMES=${SCHEDULE_TIMES:-08:00,13:00}
+      - OLLAMA_URL=${OLLAMA_URL:-http://localhost:11434}
+      - OLLAMA_MODEL=${OLLAMA_MODEL:-gemma4:latest}
+      - OLLAMA_FALLBACK_MODEL=${OLLAMA_FALLBACK_MODEL:-llama3.1:8b}
+      - OLLAMA_TIMEOUT=${OLLAMA_TIMEOUT:-240}
+      - SMTP_HOST=${SMTP_HOST:-smtp.gmail.com}
+      - SMTP_PORT=${SMTP_PORT:-587}
+      - GMAIL_USERNAME=${GMAIL_USERNAME}
+      - GMAIL_APP_PASSWORD=${GMAIL_APP_PASSWORD}
+      - EMAIL_TO=${EMAIL_TO:-${GMAIL_USERNAME}}
+      - EMAIL_FROM_NAME=${EMAIL_FROM_NAME:-Tech Brief}
+      - INSTANCE_NAME=${INSTANCE_NAME:-self-hosted}
+    volumes:
+      - ./feeds.json:/app/feeds.json:ro
+      - ./data:/data
