@@ -12,12 +12,14 @@ from __future__ import annotations
 
 import argparse
 import calendar
+import concurrent.futures
 import datetime
 import email.mime.multipart
 import email.mime.text
 import email.utils
 import hashlib
 import html
+import html.parser
 import json
 import logging
 import os
@@ -226,6 +228,22 @@ def parse_cisa_kev(src: dict, cutoff_utc: datetime.datetime) -> list[dict]:
     return items
 
 
+_KW_REGEX_CACHE: dict[str, re.Pattern[str]] = {}
+
+
+def _keyword_in_text(kw: str, text: str) -> bool:
+    key = kw.lower().strip()
+    if not key:
+        return False
+    pat = _KW_REGEX_CACHE.get(key)
+    if pat is None:
+        prefix = r"(?<!\w)" if key[0].isalnum() else ""
+        suffix = r"(?!\w)" if key[-1].isalnum() else ""
+        pat = re.compile(f"{prefix}{re.escape(key)}{suffix}")
+        _KW_REGEX_CACHE[key] = pat
+    return pat.search(text) is not None
+
+
 def score_article(art: dict, cfg: dict) -> float:
     blob = f"{art['title']} {art['summary']}".lower()
     score = art["weight"] * 10.0
@@ -235,13 +253,18 @@ def score_article(art: dict, cfg: dict) -> float:
     if cves:
         score += 8.0
 
-    for kw in cfg.get("priority_keywords", []):
-        if kw.lower() in blob:
-            score += 2.5
+    # Strongly prioritize articles matching the user's home/work stack
+    stack_hits = [kw for kw in cfg.get("stack_keywords", []) if _keyword_in_text(kw, blob)]
+    art["stack_matches"] = stack_hits[:5]
+    if stack_hits:
+        score += 6.0 + min(len(stack_hits), 4) * 3.5
 
-    for kw in cfg.get("deprioritize_keywords", []):
-        if kw.lower() in blob:
-            score -= 8.0
+    # General cyber/infra signal (capped so generic buzzwords don't drown out stack relevance)
+    prio_hits = sum(1 for kw in cfg.get("priority_keywords", []) if _keyword_in_text(kw, blob))
+    score += min(prio_hits, 4) * 2.0
+
+    deprio_hits = sum(1 for kw in cfg.get("deprioritize_keywords", []) if _keyword_in_text(kw, blob))
+    score -= min(deprio_hits, 3) * 8.0
 
     # Recency bonus (0 to +5 pts over 36h)
     age_hours = max(
@@ -294,6 +317,114 @@ def collect_candidates(cfg: dict, conn: sqlite3.Connection) -> tuple[list[dict],
     return candidates, sources_ok
 
 
+class _ArticleTextExtractor(html.parser.HTMLParser):
+    """Extract readable paragraph text from an HTML article, preferring <article>/<main>."""
+
+    SKIP_TAGS = {"script", "style", "noscript", "svg", "nav", "header", "footer", "aside", "form", "iframe"}
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._skip_depth = 0
+        self._in_main_depth = 0
+        self._in_p = False
+        self._cur: list[str] = []
+        self.main_paras: list[str] = []
+        self.all_paras: list[str] = []
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        t = tag.lower()
+        if t in self.SKIP_TAGS:
+            self._skip_depth += 1
+            return
+        if self._skip_depth:
+            return
+        if t in ("article", "main"):
+            self._in_main_depth += 1
+        elif t in ("p", "li"):
+            self._in_p = True
+            self._cur = []
+
+    def handle_endtag(self, tag: str) -> None:
+        t = tag.lower()
+        if t in self.SKIP_TAGS:
+            if self._skip_depth > 0:
+                self._skip_depth -= 1
+            return
+        if self._skip_depth:
+            return
+        if t in ("article", "main"):
+            if self._in_main_depth > 0:
+                self._in_main_depth -= 1
+        elif t in ("p", "li") and self._in_p:
+            self._in_p = False
+            text = re.sub(r"\s+", " ", "".join(self._cur)).strip()
+            if len(text) >= 40:
+                self.all_paras.append(text)
+                if self._in_main_depth > 0:
+                    self.main_paras.append(text)
+            self._cur = []
+
+    def handle_data(self, data: str) -> None:
+        if not self._skip_depth and self._in_p:
+            self._cur.append(data)
+
+
+def fetch_article_text(url: str, max_chars: int = 2400) -> str:
+    """Fetch and extract clean article body text; return empty string on failure."""
+    if not url or not url.startswith(("http://", "https://")):
+        return ""
+    try:
+        req = urllib.request.Request(
+            url,
+            headers={
+                "User-Agent": (
+                    "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
+                    "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+                ),
+                "Accept": "text/html,application/xhtml+xml;q=0.9,*/*;q=0.8",
+                "Accept-Language": "en-GB,en;q=0.9",
+            },
+        )
+        with urllib.request.urlopen(req, timeout=8) as resp:
+            ctype = (resp.headers.get("Content-Type") or "").lower()
+            if "html" not in ctype and "xml" not in ctype:
+                return ""
+            raw = resp.read(262144)
+        parser = _ArticleTextExtractor()
+        parser.feed(raw.decode("utf-8", errors="ignore"))
+        paras = parser.main_paras if len(parser.main_paras) >= 2 else parser.all_paras
+        if not paras:
+            return ""
+        joined = " ".join(paras)
+        joined = re.sub(r"\s+", " ", joined).strip()
+        if len(joined) < 200:
+            return ""
+        return joined[:max_chars]
+    except Exception:
+        return ""
+
+
+def enrich_candidates_with_articles(candidates: list[dict], top_n: int = 10) -> int:
+    """Fetch full article text in parallel for top_n scored candidates."""
+    targets = candidates[:top_n]
+    if not targets:
+        return 0
+    fetched_count = 0
+    with concurrent.futures.ThreadPoolExecutor(max_workers=6) as pool:
+        future_map = {pool.submit(fetch_article_text, c["url"]): c for c in targets}
+        for fut in concurrent.futures.as_completed(future_map):
+            cand = future_map[fut]
+            try:
+                body = fut.result()
+            except Exception:
+                body = ""
+            if body:
+                cand["article_text"] = body
+                fetched_count += 1
+    log.info("Fetched full article text for %d/%d top candidates", fetched_count, len(targets))
+    return fetched_count
+
+
 def call_ollama(model: str, system_prompt: str, user_prompt: str) -> dict:
     body: dict = {
         "model": model,
@@ -305,8 +436,8 @@ def call_ollama(model: str, system_prompt: str, user_prompt: str) -> dict:
         ],
         "options": {
             "temperature": 0.25,
-            "num_ctx": 8192,
-            "num_predict": 2048,
+            "num_ctx": 16384 if any(k in model.lower() for k in ("gemma4", "qwen3")) else 4096,
+            "num_predict": 3072,
         },
     }
     if any(k in model.lower() for k in ("gemma4", "qwen3", "deepseek-r1")):
@@ -332,38 +463,60 @@ def summarize_with_llm(candidates: list[dict], cfg: dict, edition_label: str) ->
     max_stories = int(cfg.get("max_stories", 7))
     target_count = min(max_stories, len(candidates))
 
-    compact_feed = []
-    for c in candidates:
-        age_h = int(
-            max(0, (datetime.datetime.now(datetime.timezone.utc) - c["published_utc"]).total_seconds() // 3600)
-        )
-        compact_feed.append(
-            {
+    enrich_candidates_with_articles(candidates, top_n=min(12, len(candidates)))
+
+    focus_profile = cfg.get("focus_profile") or (
+        "Windows stack (Windows Server, Windows 10/11, Active Directory, Entra ID, M365, IIS, Exchange, Intune), "
+        "Azure, virtual hosts & virtual machines (Hyper-V, VMware ESXi/vSphere/vCenter, Proxmox, KVM/QEMU), "
+        "Linux, and Docker/containers."
+    )
+
+    def build_feed(include_full_text: bool) -> list[dict]:
+        items = []
+        for c in candidates:
+            age_h = int(
+                max(0, (datetime.datetime.now(datetime.timezone.utc) - c["published_utc"]).total_seconds() // 3600)
+            )
+            entry = {
                 "id": c["id"],
                 "source": c["source"],
                 "age_hours": age_h,
                 "title": c["title"],
-                "snippet": c["summary"][:320],
+                "snippet": c["summary"][:1000] if include_full_text else c["summary"][:320],
             }
-        )
+            if c.get("stack_matches"):
+                entry["stack_matches"] = c["stack_matches"]
+            if include_full_text and c.get("article_text"):
+                entry["article_text"] = c["article_text"]
+            items.append(entry)
+        return items
+
+    compact_feed = build_feed(include_full_text=True)
 
     system_prompt = (
         "You are an expert cybersecurity & infrastructure editor writing a daily tech briefing "
-        "specifically designed for someone with ADHD who runs a Linux/Docker homelab and works in tech.\n"
-        "Writing rules (CRITICAL):\n"
+        "specifically designed for someone with ADHD who manages home and work systems.\n"
+        f"Reader's target stack: {focus_profile}\n"
+        "Writing & selection rules (CRITICAL):\n"
         "- Zero fluff, zero corporate jargon, zero filler phrases ('In a recent development...').\n"
         "- Ultra-scannable, plain English, direct, slightly punchy.\n"
-        "- Strictly prioritize: active exploits/CVEs, major breaches/cyber attacks, and meaningful "
-        "infrastructure/Linux/cloud/networking changes.\n"
-        "- Ignore consumer gadgets, general entertainment, or duplicate stories covering the exact same event "
-        "(pick the best single article if two sources cover the same news).\n"
-        "- Never invent facts, CVEs, or details not in the provided snippets.\n"
+        "- Strongly prioritize stories affecting the reader's target stack (Windows stack, Azure, "
+        "virtual hosts/hypervisors and VMs, Linux, Docker/containers): active exploits/CVEs, patches, "
+        "outages, security incidents, and meaningful platform/licensing/operational changes.\n"
+        "- Still include major internet-wide threats, critical CISA KEVs, or massive breaches if genuinely "
+        "significant, but prefer stack-relevant stories over niche off-stack advisories.\n"
+        "- Skip off-stack niche vendor/industrial/ERP bugs (e.g. SCADA/PLC, Siemens, Oracle DB, SAP, "
+        "WordPress plugins), mobile-only/consumer gadgets, 'top 10' listicles, and duplicate stories "
+        "covering the exact same event (pick the best single article if two sources cover the same news).\n"
+        "- Always surface concrete technical facts when present in the text: exact CVE IDs, affected products/versions, exploit/attack method, and fixed/patched versions.\n"
+        "- Never invent facts, CVEs, versions, or details not in the provided snippets or article_text.\n"
         "- Return ONLY valid JSON matching the exact requested schema."
     )
 
     user_prompt = (
         f"Prepare the {edition_label} briefing from the {len(compact_feed)} candidate articles below.\n"
-        f"Select the top {target_count} most useful, distinct stories (fewer only if fewer are genuinely relevant).\n\n"
+        f"Select the top {target_count} most relevant, distinct stories for the reader's stack "
+        "(fewer only if fewer are genuinely relevant).\n\n"
         "Return strict JSON with this exact schema:\n"
         "{\n"
         '  "vibe_check": "One short sentence (max 20 words) summing up the threat/infra mood right now.",\n'
@@ -378,16 +531,20 @@ def summarize_with_llm(candidates: list[dict], cfg: dict, edition_label: str) ->
         '      "severity": "ACT" | "WATCH" | "FYI",\n'
         '      "category": "VULN" | "CYBER" | "INFRA",\n'
         '      "headline": "Punchy plain-English headline (max 12 words)",\n'
-        '      "what_happened": "1-2 short crisp sentences explaining the core fact.",\n'
-        '      "why_it_matters": "1 short sentence explaining practical impact (patching, homelab, cloud, security).",\n'
-        '      "takeaway": "3-7 word quick action, e.g. Patch Fortinet ASAP / No action needed / Worth a quick read"\n'
+        '      "what_happened": "2-3 crisp plain-English sentences covering the core incident/change with specific technical substance.",\n'
+        '      "key_details": [\n'
+        '        "Short concrete technical bullet (max 18 words): e.g. Affected versions / CVE ID / attack vector",\n'
+        '        "Short concrete technical bullet (max 18 words): e.g. Fix version, workaround, or scope of impact"\n'
+        '      ],\n'
+        '      "why_it_matters": "1-2 crisp sentences explaining practical impact for Windows/Azure/virtualization work systems or a Linux/Docker homelab.",\n'
+        '      "takeaway": "3-8 word quick action, e.g. Patch VMware vCenter ASAP / Check Azure VM backups / No action needed"\n'
         "    }\n"
         "  ]\n"
         "}\n\n"
         "Severity guide:\n"
-        "- ACT: Actively exploited CVE (CISA KEV), critical zero-day, major patch needed now, or widespread outage.\n"
-        "- WATCH: Serious vulnerability, major breach, or notable infra/platform breaking change to keep an eye on.\n"
-        "- FYI: Interesting cyber/infra news, research, or ecosystem shift with no immediate action needed.\n\n"
+        "- ACT: Actively exploited CVE (CISA KEV), critical zero-day, urgent patch for Windows/Azure/hypervisors/Linux/Docker, or widespread outage.\n"
+        "- WATCH: Serious vulnerability, major breach, or notable platform/virtualization/cloud change to keep an eye on.\n"
+        "- FYI: Useful cyber/infra news, release, or ecosystem shift with no immediate action needed.\n\n"
         f"Candidates:\n{json.dumps(compact_feed, ensure_ascii=False)}"
     )
 
@@ -398,7 +555,12 @@ def summarize_with_llm(candidates: list[dict], cfg: dict, edition_label: str) ->
     last_err = None
     for model in models_to_try:
         try:
-            result = call_ollama(model, system_prompt, user_prompt)
+            if any(k in model.lower() for k in ("gemma4", "qwen3")):
+                prompt_for_model = user_prompt
+            else:
+                compact_small = build_feed(include_full_text=False)
+                prompt_for_model = user_prompt.split("Candidates:\n")[0] + "Candidates:\n" + json.dumps(compact_small, ensure_ascii=False)
+            result = call_ollama(model, system_prompt, prompt_for_model)
             validated = validate_llm_output(result, candidates)
             if validated["stories"]:
                 return validated, f"Ollama ({model})"
@@ -447,9 +609,14 @@ def validate_llm_output(result: dict, candidates: list[dict]) -> dict:
                 "severity": sev,
                 "category": cat,
                 "headline": clean_text(str(s.get("headline") or orig["title"]), 140),
-                "what_happened": clean_text(str(s.get("what_happened") or orig["summary"]), 360),
-                "why_it_matters": clean_text(str(s.get("why_it_matters") or ""), 240),
-                "takeaway": clean_text(str(s.get("takeaway") or "Worth a quick scan"), 90),
+                "what_happened": clean_text(str(s.get("what_happened") or orig["summary"]), 540),
+                "key_details": [
+                    clean_text(str(d), 160)
+                    for d in (s.get("key_details") or [])
+                    if str(d).strip()
+                ][:3],
+                "why_it_matters": clean_text(str(s.get("why_it_matters") or ""), 340),
+                "takeaway": clean_text(str(s.get("takeaway") or "Worth a quick scan"), 100),
             }
         )
 
@@ -567,6 +734,17 @@ def render_email(
         age_h = int(max(0, (datetime.datetime.now(datetime.timezone.utc) - s["published_utc"]).total_seconds() // 3600))
         age_str = f"{age_h}h ago" if age_h >= 1 else "just now"
 
+        details_block = ""
+        if s.get("key_details"):
+            bullets = "".join(
+                f'<li style="margin:0 0 4px 0;padding:0;line-height:1.45;color:#334155;">{html.escape(d)}</li>'
+                for d in s["key_details"]
+            )
+            details_block = (
+                f'<ul style="margin:10px 0 0 0;padding:8px 12px 4px 26px;background:#f8fafc;'
+                f'border-radius:6px;font-size:13px;">{bullets}</ul>'
+            )
+
         why_block = ""
         if s.get("why_it_matters"):
             why_block = (
@@ -601,6 +779,7 @@ def render_email(
               <p style="margin:0;font-size:14px;line-height:1.55;color:#1e293b;">
                 {html.escape(s['what_happened'])}
               </p>
+              {details_block}
               {why_block}
               <div style="margin:12px 0 0 0;padding-top:10px;border-top:1px solid #f1f5f9;">
                 {takeaway_block}
@@ -618,6 +797,7 @@ def render_email(
             [
                 f"[{s['severity']} | {s['category']}] {s['headline']} ({s['source']}, {age_str})",
                 f"  What: {s['what_happened']}",
+                *[f"    - {d}" for d in (s.get("key_details") or [])],
                 *( [f"  Why:  {s['why_it_matters']}"] if s.get("why_it_matters") else [] ),
                 *( [f"  Next: {s['takeaway']}"] if s.get("takeaway") else [] ),
                 f"  Link: {s['url']}",
